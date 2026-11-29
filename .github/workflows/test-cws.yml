@@ -1,0 +1,65 @@
+name: Test Chrome Web Store credentials
+
+on:
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check secrets are set
+        env:
+          EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
+          PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID }}
+          CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
+          REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
+        run: |
+          missing=""
+          for name in EXTENSION_ID PUBLISHER_ID CLIENT_ID CLIENT_SECRET REFRESH_TOKEN; do
+            [ -z "${!name}" ] && missing="$missing CWS_$name"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Secrets manquants:$missing"
+            exit 1
+          fi
+
+      - name: Exchange refresh token for access token
+        id: auth
+        env:
+          CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
+          REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
+        run: |
+          response=$(curl -sS -w '\n%{http_code}' https://oauth2.googleapis.com/token \
+            -d "client_id=$CLIENT_ID" \
+            -d "client_secret=$CLIENT_SECRET" \
+            -d "refresh_token=$REFRESH_TOKEN" \
+            -d "grant_type=refresh_token")
+          code=$(tail -n1 <<< "$response")
+          body=$(sed '$d' <<< "$response")
+          if [ "$code" != "200" ]; then
+            echo "::error::Échange du refresh token refusé (HTTP $code) : $(jq -r '.error_description // .error // .' <<< "$body")"
+            exit 1
+          fi
+          token=$(jq -r .access_token <<< "$body")
+          echo "::add-mask::$token"
+          echo "token=$token" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch extension status
+        env:
+          TOKEN: ${{ steps.auth.outputs.token }}
+          PUBLISHER_ID: ${{ secrets.CWS_PUBLISHER_ID }}
+          EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
+        run: |
+          response=$(curl -sS -w '\n%{http_code}' \
+            -H "Authorization: Bearer $TOKEN" \
+            "https://chromewebstore.googleapis.com/v2/publishers/$PUBLISHER_ID/items/$EXTENSION_ID:fetchStatus")
+          code=$(tail -n1 <<< "$response")
+          body=$(sed '$d' <<< "$response")
+          echo "$body" | jq . 2>/dev/null || echo "$body"
+          if [ "$code" != "200" ]; then
+            echo "::error::fetchStatus a échoué (HTTP $code) — vérifie CWS_PUBLISHER_ID, CWS_EXTENSION_ID et que le compte connecté est propriétaire de l'extension."
+            exit 1
+          fi
+          echo "### ✅ Authentification et IDs OK" >> "$GITHUB_STEP_SUMMARY"
